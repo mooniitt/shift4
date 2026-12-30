@@ -84,7 +84,7 @@ internal sealed partial class SelectionOverlayWindow : Window
 
     private bool _isClosingOrFinished;
 
-    public SelectionOverlayWindow(
+    internal SelectionOverlayWindow(
         MonitorDisplayInfo monitor,
         BitmapSource capturedImage,
         Action<BitmapSource, Win32.RECT> onComplete,
