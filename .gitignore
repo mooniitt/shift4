@@ -1,7 +1,15 @@
 # macOS
 .DS_Store
-
-# Build artifacts
-Shift4.app/
 *.app/
 .build/
+
+# Windows / .NET
+windows/bin/
+windows/obj/
+windows/dist/
+windows/publish/
+*.user
+*.suo
+*.cache
+*.exe
+Thumbs.db
