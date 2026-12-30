@@ -21,6 +21,15 @@
               Fill="#61000000"
               IsHitTestVisible="False" />
 
+        <!-- 2.5 独立应用窗口穿透预览层（选中应用窗口时展示无遮挡内容） -->
+        <Canvas x:Name="IsolatedWindowHostCanvas" IsHitTestVisible="False">
+            <Canvas x:Name="IsolatedWindowClipCanvas" ClipToBounds="True" Visibility="Collapsed">
+                <Image x:Name="IsolatedWindowImage"
+                       Stretch="Fill"
+                       RenderOptions.BitmapScalingMode="NearestNeighbor" />
+            </Canvas>
+        </Canvas>
+
         <!-- 3. 箭头标注层（严格裁剪在选区内） -->
         <Canvas x:Name="AnnotationHostCanvas" IsHitTestVisible="False">
             <Canvas x:Name="AnnotationClipCanvas" ClipToBounds="True" />

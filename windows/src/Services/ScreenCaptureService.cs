@@ -9,6 +9,33 @@ using Shift4.Native;
 
 namespace Shift4.Services;
 
+internal readonly struct WindowCandidate
+{
+    public IntPtr Hwnd { get; }
+    /// <summary>完整视觉窗口（剔除阴影边）在当前显示器覆盖层中的局部 DIP 坐标。</summary>
+    public Rect FullRectDip { get; }
+    /// <summary>裁剪到当前显示器可见边界内的局部 DIP 坐标。</summary>
+    public Rect VisibleRectDip { get; }
+    /// <summary>GetWindowRect 原始物理像素边界（与 PrintWindow 输出画布一致）。</summary>
+    public Win32.RECT WindowRectPhys { get; }
+    /// <summary>DWMWA_EXTENDED_FRAME_BOUNDS 视觉真实物理像素边界。</summary>
+    public Win32.RECT ExtendedBoundsPhys { get; }
+
+    public WindowCandidate(
+        IntPtr hwnd,
+        Rect fullRectDip,
+        Rect visibleRectDip,
+        Win32.RECT windowRectPhys,
+        Win32.RECT extendedBoundsPhys)
+    {
+        Hwnd = hwnd;
+        FullRectDip = fullRectDip;
+        VisibleRectDip = visibleRectDip;
+        WindowRectPhys = windowRectPhys;
+        ExtendedBoundsPhys = extendedBoundsPhys;
+    }
+}
+
 internal static class ScreenCaptureService
 {
     public static MonitorDisplayInfo GetMonitorAtCursor()
@@ -53,12 +80,12 @@ internal static class ScreenCaptureService
     }
 
     /// <summary>
-    /// 按 Z-order（从前到后）枚举目标显示器上的可见应用窗口，精准剔除 Win10/11 不可见阴影边与 UWP 挂起窗，
-    /// 并换算为该显示器覆盖层的局部 DIP 坐标。
+    /// 按 Z-order（从前到后）枚举目标显示器上的可见应用窗口候选，精准剔除 Win10/11 阴影边与 UWP 挂起窗，
+    /// 并保留句柄与物理边界以支持穿透遮挡捕获。
     /// </summary>
-    public static IReadOnlyList<Rect> GetVisibleWindowRects(MonitorDisplayInfo monitor)
+    public static IReadOnlyList<WindowCandidate> GetVisibleWindowCandidates(MonitorDisplayInfo monitor)
     {
-        var results = new List<Rect>();
+        var results = new List<WindowCandidate>();
         uint selfPid = (uint)Environment.ProcessId;
         var classBuf = new StringBuilder(128);
         Win32.RECT monBounds = monitor.MonitorBounds;
@@ -99,26 +126,31 @@ internal static class ScreenCaptureService
                 }
             }
 
-            Win32.RECT winRect;
+            if (!Win32.GetWindowRect(hwnd, out Win32.RECT rawRect))
+            {
+                return true;
+            }
+
+            Win32.RECT extRect;
             int dwmHr = Win32.DwmGetWindowAttribute(
                 hwnd,
                 Win32.DWMWA_EXTENDED_FRAME_BOUNDS,
-                out winRect,
+                out extRect,
                 Marshal.SizeOf<Win32.RECT>());
-            if (dwmHr != 0 && !Win32.GetWindowRect(hwnd, out winRect))
+            if (dwmHr != 0)
+            {
+                extRect = rawRect;
+            }
+
+            if (extRect.Width < 40 || extRect.Height < 40)
             {
                 return true;
             }
 
-            if (winRect.Width < 40 || winRect.Height < 40)
-            {
-                return true;
-            }
-
-            int left = Math.Max(winRect.Left, monBounds.Left);
-            int top = Math.Max(winRect.Top, monBounds.Top);
-            int right = Math.Min(winRect.Right, monBounds.Right);
-            int bottom = Math.Min(winRect.Bottom, monBounds.Bottom);
+            int left = Math.Max(extRect.Left, monBounds.Left);
+            int top = Math.Max(extRect.Top, monBounds.Top);
+            int right = Math.Min(extRect.Right, monBounds.Right);
+            int bottom = Math.Min(extRect.Bottom, monBounds.Bottom);
             int clippedW = right - left;
             int clippedH = bottom - top;
             if (clippedW < 24 || clippedH < 24)
@@ -126,16 +158,113 @@ internal static class ScreenCaptureService
                 return true;
             }
 
-            results.Add(new Rect(
+            var fullDip = new Rect(
+                (extRect.Left - monBounds.Left) / monitor.ScaleX,
+                (extRect.Top - monBounds.Top) / monitor.ScaleY,
+                extRect.Width / monitor.ScaleX,
+                extRect.Height / monitor.ScaleY);
+
+            var visibleDip = new Rect(
                 (left - monBounds.Left) / monitor.ScaleX,
                 (top - monBounds.Top) / monitor.ScaleY,
                 clippedW / monitor.ScaleX,
-                clippedH / monitor.ScaleY));
+                clippedH / monitor.ScaleY);
 
+            results.Add(new WindowCandidate(hwnd, fullDip, visibleDip, rawRect, extRect));
             return true;
         }, IntPtr.Zero);
 
         return results;
+    }
+
+    /// <summary>
+    /// 使用 PrintWindow(PW_RENDERFULLCONTENT) 穿透前方遮挡窗口，独立抓取目标应用窗口并精确裁去阴影边。
+    /// 若窗口不可捕获则返回 null，调用方回退至屏幕定格底图。
+    /// </summary>
+    public static BitmapSource? CaptureWindow(WindowCandidate candidate)
+    {
+        if (!Win32.IsWindow(candidate.Hwnd) || !Win32.IsWindowVisible(candidate.Hwnd) || Win32.IsIconic(candidate.Hwnd))
+        {
+            return null;
+        }
+
+        int rawW = candidate.WindowRectPhys.Width;
+        int rawH = candidate.WindowRectPhys.Height;
+        int extW = candidate.ExtendedBoundsPhys.Width;
+        int extH = candidate.ExtendedBoundsPhys.Height;
+        if (rawW <= 0 || rawH <= 0 || extW <= 0 || extH <= 0)
+        {
+            return null;
+        }
+
+        IntPtr screenDc = Win32.GetDC(IntPtr.Zero);
+        if (screenDc == IntPtr.Zero) return null;
+
+        IntPtr rawDc = IntPtr.Zero;
+        IntPtr rawBmp = IntPtr.Zero;
+        IntPtr rawOld = IntPtr.Zero;
+
+        IntPtr cropDc = IntPtr.Zero;
+        IntPtr cropBmp = IntPtr.Zero;
+        IntPtr cropOld = IntPtr.Zero;
+
+        try
+        {
+            rawDc = Win32.CreateCompatibleDC(screenDc);
+            rawBmp = Win32.CreateCompatibleBitmap(screenDc, rawW, rawH);
+            if (rawDc == IntPtr.Zero || rawBmp == IntPtr.Zero) return null;
+            rawOld = Win32.SelectObject(rawDc, rawBmp);
+
+            bool ok = Win32.PrintWindow(candidate.Hwnd, rawDc, Win32.PW_RENDERFULLCONTENT);
+            if (!ok)
+            {
+                return null;
+            }
+
+            int srcX = Math.Clamp(candidate.ExtendedBoundsPhys.Left - candidate.WindowRectPhys.Left, 0, Math.Max(0, rawW - 1));
+            int srcY = Math.Clamp(candidate.ExtendedBoundsPhys.Top - candidate.WindowRectPhys.Top, 0, Math.Max(0, rawH - 1));
+            int copyW = Math.Clamp(extW, 1, rawW - srcX);
+            int copyH = Math.Clamp(extH, 1, rawH - srcY);
+
+            IntPtr finalBmp;
+            if (srcX == 0 && srcY == 0 && copyW == rawW && copyH == rawH)
+            {
+                finalBmp = rawBmp;
+            }
+            else
+            {
+                cropDc = Win32.CreateCompatibleDC(screenDc);
+                cropBmp = Win32.CreateCompatibleBitmap(screenDc, copyW, copyH);
+                if (cropDc == IntPtr.Zero || cropBmp == IntPtr.Zero) return null;
+                cropOld = Win32.SelectObject(cropDc, cropBmp);
+                Win32.BitBlt(cropDc, 0, 0, copyW, copyH, rawDc, srcX, srcY, Win32.SRCCOPY);
+                finalBmp = cropBmp;
+            }
+
+            BitmapSource source = Imaging.CreateBitmapSourceFromHBitmap(
+                finalBmp,
+                IntPtr.Zero,
+                Int32Rect.Empty,
+                BitmapSizeOptions.FromEmptyOptions());
+            source.Freeze();
+            return source;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (cropOld != IntPtr.Zero && cropDc != IntPtr.Zero) Win32.SelectObject(cropDc, cropOld);
+            if (cropBmp != IntPtr.Zero) Win32.DeleteObject(cropBmp);
+            if (cropDc != IntPtr.Zero) Win32.DeleteDC(cropDc);
+
+            if (rawOld != IntPtr.Zero && rawDc != IntPtr.Zero) Win32.SelectObject(rawDc, rawOld);
+            if (rawBmp != IntPtr.Zero) Win32.DeleteObject(rawBmp);
+            if (rawDc != IntPtr.Zero) Win32.DeleteDC(rawDc);
+
+            Win32.ReleaseDC(IntPtr.Zero, screenDc);
+        }
     }
 
     /// <summary>

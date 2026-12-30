@@ -10,6 +10,7 @@ using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using Shift4.Geometry;
 using Shift4.Native;
+using Shift4.Services;
 
 namespace Shift4.UI;
 
@@ -54,9 +55,9 @@ internal sealed partial class SelectionOverlayWindow : Window
 
     private readonly MonitorDisplayInfo _monitor;
     private readonly BitmapSource _capturedImage;
-    private readonly IReadOnlyList<Rect> _windowRects;
+    private readonly IReadOnlyList<WindowCandidate> _windowCandidates;
     private readonly Action<BitmapSource, Win32.RECT> _onComplete;
-    private readonly Action<Win32.RECT> _onStartRecording;
+    private readonly Action<Win32.RECT, WindowRecordingTarget?> _onStartRecording;
     private readonly Action _onCancel;
 
     private readonly Dictionary<Corner, Path> _cornerHandles;
@@ -70,8 +71,12 @@ internal sealed partial class SelectionOverlayWindow : Window
     private Point? _selectCurrent;
     private bool _isDraggingSelection;
     private bool _hasPassedDragThreshold;
-    private Rect? _hoveredWindowRect;
-    private Rect? _pressedWindowRect;
+    private WindowCandidate? _hoveredWindow;
+    private WindowCandidate? _pressedWindow;
+
+    // 单窗口穿透遮挡状态
+    private WindowCandidate? _lockedWindow;
+    private BitmapSource? _isolatedWindowImage;
 
     // 选区平移 / 四角缩放状态
     private DragKind _dragKind = DragKind.None;
@@ -94,16 +99,16 @@ internal sealed partial class SelectionOverlayWindow : Window
     internal SelectionOverlayWindow(
         MonitorDisplayInfo monitor,
         BitmapSource capturedImage,
-        IReadOnlyList<Rect> windowRects,
+        IReadOnlyList<WindowCandidate> windowCandidates,
         Action<BitmapSource, Win32.RECT> onComplete,
-        Action<Win32.RECT> onStartRecording,
+        Action<Win32.RECT, WindowRecordingTarget?> onStartRecording,
         Action onCancel)
     {
         InitializeComponent();
 
         _monitor = monitor;
         _capturedImage = capturedImage;
-        _windowRects = windowRects;
+        _windowCandidates = windowCandidates;
         _onComplete = onComplete;
         _onStartRecording = onStartRecording;
         _onCancel = onCancel;
@@ -204,7 +209,17 @@ internal sealed partial class SelectionOverlayWindow : Window
         if (_isClosingOrFinished || _mode != OverlayMode.Annotating) return;
         _isClosingOrFinished = true;
         Win32.RECT physRect = _monitor.DipRectToPhysicalScreenRect(_selectionRect);
-        _onStartRecording(physRect);
+
+        WindowRecordingTarget? target = null;
+        if (_lockedWindow.HasValue && IsRectWithinWindow(_selectionRect, _lockedWindow.Value))
+        {
+            WindowCandidate locked = _lockedWindow.Value;
+            int offsetX = physRect.Left - locked.ExtendedBoundsPhys.Left;
+            int offsetY = physRect.Top - locked.ExtendedBoundsPhys.Top;
+            target = new WindowRecordingTarget(locked.Hwnd, offsetX, offsetY);
+        }
+
+        _onStartRecording(physRect, target);
     }
 
     private void TriggerCancel()
@@ -476,29 +491,69 @@ internal sealed partial class SelectionOverlayWindow : Window
         }
     }
 
-    private Rect? HitTestWindow(Point pt)
+    private WindowCandidate? HitTestWindow(Point pt)
     {
-        for (int i = 0; i < _windowRects.Count; i++)
+        for (int i = 0; i < _windowCandidates.Count; i++)
         {
-            if (_windowRects[i].Contains(pt))
+            if (_windowCandidates[i].VisibleRectDip.Contains(pt))
             {
-                return _windowRects[i];
+                return _windowCandidates[i];
             }
         }
         return null;
     }
 
+    private static bool IsRectWithinWindow(Rect rect, WindowCandidate candidate)
+    {
+        Rect full = candidate.FullRectDip;
+        const double tol = 2.0;
+        return rect.Left >= full.Left - tol
+            && rect.Top >= full.Top - tol
+            && rect.Right <= full.Right + tol
+            && rect.Bottom <= full.Bottom + tol;
+    }
+
+    private void ClearLockedWindow()
+    {
+        _lockedWindow = null;
+        _isolatedWindowImage = null;
+        IsolatedWindowImage.Source = null;
+        IsolatedWindowClipCanvas.Visibility = Visibility.Collapsed;
+    }
+
+    private void UpdateIsolatedWindowPreview(Rect rect)
+    {
+        if (!_lockedWindow.HasValue || _isolatedWindowImage == null)
+        {
+            IsolatedWindowClipCanvas.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        Rect full = _lockedWindow.Value.FullRectDip;
+        Canvas.SetLeft(IsolatedWindowClipCanvas, rect.Left);
+        Canvas.SetTop(IsolatedWindowClipCanvas, rect.Top);
+        IsolatedWindowClipCanvas.Width = rect.Width;
+        IsolatedWindowClipCanvas.Height = rect.Height;
+
+        IsolatedWindowImage.Source = _isolatedWindowImage;
+        Canvas.SetLeft(IsolatedWindowImage, full.Left - rect.Left);
+        Canvas.SetTop(IsolatedWindowImage, full.Top - rect.Top);
+        IsolatedWindowImage.Width = full.Width;
+        IsolatedWindowImage.Height = full.Height;
+        IsolatedWindowClipCanvas.Visibility = Visibility.Visible;
+    }
+
     private void UpdateWindowHover(Point pt, bool force = false)
     {
         if (_mode != OverlayMode.Selecting || _isDraggingSelection) return;
-        Rect? hit = HitTestWindow(pt);
-        if (!force && hit == _hoveredWindowRect) return;
-        _hoveredWindowRect = hit;
+        WindowCandidate? hit = HitTestWindow(pt);
+        if (!force && hit?.Hwnd == _hoveredWindow?.Hwnd) return;
+        _hoveredWindow = hit;
 
         if (hit.HasValue)
         {
             UpdateBorderVisualState(BorderVisualState.WindowHover);
-            UpdateOverlay(hit.Value, showBadge: true, showHandles: false);
+            UpdateOverlay(hit.Value.VisibleRectDip, showBadge: true, showHandles: false);
         }
         else
         {
@@ -507,11 +562,13 @@ internal sealed partial class SelectionOverlayWindow : Window
         }
     }
 
-    private void EnterAnnotatingMode(Rect rect, Point cursorPoint)
+    private void EnterAnnotatingMode(Rect rect, Point cursorPoint, WindowCandidate? windowCandidate = null)
     {
-        _hoveredWindowRect = null;
-        _pressedWindowRect = null;
+        _hoveredWindow = null;
+        _pressedWindow = null;
         _hasPassedDragThreshold = false;
+        ClearLockedWindow();
+
         _selectionRect = rect;
         _mode = OverlayMode.Annotating;
         SyncAnnotationContainer(rect);
@@ -519,6 +576,17 @@ internal sealed partial class SelectionOverlayWindow : Window
         UpdateOverlay(rect, showBadge: false, showHandles: true);
         PositionRecordButton(rect);
         UpdateCursorAndHoverState(cursorPoint);
+
+        if (windowCandidate.HasValue)
+        {
+            BitmapSource? isolated = ScreenCaptureService.CaptureWindow(windowCandidate.Value);
+            if (isolated != null)
+            {
+                _lockedWindow = windowCandidate.Value;
+                _isolatedWindowImage = isolated;
+                UpdateIsolatedWindowPreview(rect);
+            }
+        }
     }
 
     private void ApplyBorderStyle(BorderVisualState state)
@@ -690,7 +758,7 @@ internal sealed partial class SelectionOverlayWindow : Window
 
         if (_mode == OverlayMode.Selecting)
         {
-            Rect? hitWindow = _hoveredWindowRect ?? HitTestWindow(loc);
+            WindowCandidate? hitWindow = _hoveredWindow ?? HitTestWindow(loc);
             if (e.ClickCount == 2 && !hitWindow.HasValue)
             {
                 _isDraggingSelection = false;
@@ -701,7 +769,7 @@ internal sealed partial class SelectionOverlayWindow : Window
 
             _selectStart = loc;
             _selectCurrent = loc;
-            _pressedWindowRect = hitWindow;
+            _pressedWindow = hitWindow;
             _hasPassedDragThreshold = false;
             _isDraggingSelection = true;
             RootGrid.CaptureMouse();
@@ -786,7 +854,7 @@ internal sealed partial class SelectionOverlayWindow : Window
                     if (Math.Sqrt(dx * dx + dy * dy) >= 4.0)
                     {
                         _hasPassedDragThreshold = true;
-                        _hoveredWindowRect = null;
+                        _hoveredWindow = null;
                         UpdateBorderVisualState(BorderVisualState.Normal);
                     }
                     else
@@ -815,6 +883,17 @@ internal sealed partial class SelectionOverlayWindow : Window
             var movedRect = new Rect(clampedX, clampedY, _moveOriginRect.Width, _moveOriginRect.Height);
 
             _selectionRect = movedRect;
+            if (_lockedWindow.HasValue)
+            {
+                if (IsRectWithinWindow(movedRect, _lockedWindow.Value))
+                {
+                    UpdateIsolatedWindowPreview(movedRect);
+                }
+                else
+                {
+                    ClearLockedWindow();
+                }
+            }
             SyncAnnotationContainer(movedRect);
             UpdateOverlay(movedRect, showBadge: false, showHandles: true);
             PositionRecordButton(movedRect);
@@ -828,6 +907,17 @@ internal sealed partial class SelectionOverlayWindow : Window
             double dy = _selectionRect.Top - resized.Top;
 
             _selectionRect = resized;
+            if (_lockedWindow.HasValue)
+            {
+                if (IsRectWithinWindow(resized, _lockedWindow.Value))
+                {
+                    UpdateIsolatedWindowPreview(resized);
+                }
+                else
+                {
+                    ClearLockedWindow();
+                }
+            }
             SyncAnnotationContainer(resized);
             if (dx != 0 || dy != 0)
             {
@@ -867,13 +957,13 @@ internal sealed partial class SelectionOverlayWindow : Window
 
             if (!_hasPassedDragThreshold)
             {
-                Rect? clickedWindow = _pressedWindowRect;
+                WindowCandidate? clickedWindow = _pressedWindow;
                 _selectStart = null;
                 _selectCurrent = null;
-                _pressedWindowRect = null;
+                _pressedWindow = null;
                 if (clickedWindow.HasValue)
                 {
-                    EnterAnnotatingMode(clickedWindow.Value, loc);
+                    EnterAnnotatingMode(clickedWindow.Value.VisibleRectDip, loc, clickedWindow.Value);
                 }
                 else
                 {
@@ -883,7 +973,7 @@ internal sealed partial class SelectionOverlayWindow : Window
             }
 
             _selectCurrent = loc;
-            _pressedWindowRect = null;
+            _pressedWindow = null;
             _hasPassedDragThreshold = false;
 
             Rect? maybeRect = CurrentDraggingSelectionRect;
@@ -895,7 +985,7 @@ internal sealed partial class SelectionOverlayWindow : Window
                 return;
             }
 
-            EnterAnnotatingMode(maybeRect.Value, loc);
+            EnterAnnotatingMode(maybeRect.Value, loc, windowCandidate: null);
             return;
         }
 
@@ -978,19 +1068,39 @@ internal sealed partial class SelectionOverlayWindow : Window
         if (_isClosingOrFinished) return;
         _isClosingOrFinished = true;
 
-        Rect bounds = BoundsRect;
-        double scaleX = _capturedImage.PixelWidth / bounds.Width;
-        double scaleY = _capturedImage.PixelHeight / bounds.Height;
+        BitmapSource sourceImage;
+        int cropX;
+        int cropY;
+        int cropW;
+        int cropH;
 
-        int cropX = (int)Math.Floor(logicalRect.Left * scaleX);
-        int cropY = (int)Math.Floor(logicalRect.Top * scaleY);
-        int cropW = (int)Math.Ceiling(logicalRect.Width * scaleX);
-        int cropH = (int)Math.Ceiling(logicalRect.Height * scaleY);
+        if (_lockedWindow.HasValue && _isolatedWindowImage != null && IsRectWithinWindow(logicalRect, _lockedWindow.Value))
+        {
+            Rect full = _lockedWindow.Value.FullRectDip;
+            sourceImage = _isolatedWindowImage;
+            double scaleX = sourceImage.PixelWidth / Math.Max(full.Width, 1.0);
+            double scaleY = sourceImage.PixelHeight / Math.Max(full.Height, 1.0);
+            cropX = (int)Math.Floor((logicalRect.Left - full.Left) * scaleX);
+            cropY = (int)Math.Floor((logicalRect.Top - full.Top) * scaleY);
+            cropW = (int)Math.Ceiling(logicalRect.Width * scaleX);
+            cropH = (int)Math.Ceiling(logicalRect.Height * scaleY);
+        }
+        else
+        {
+            Rect bounds = BoundsRect;
+            sourceImage = _capturedImage;
+            double scaleX = sourceImage.PixelWidth / bounds.Width;
+            double scaleY = sourceImage.PixelHeight / bounds.Height;
+            cropX = (int)Math.Floor(logicalRect.Left * scaleX);
+            cropY = (int)Math.Floor(logicalRect.Top * scaleY);
+            cropW = (int)Math.Ceiling(logicalRect.Width * scaleX);
+            cropH = (int)Math.Ceiling(logicalRect.Height * scaleY);
+        }
 
-        cropX = Math.Clamp(cropX, 0, Math.Max(0, _capturedImage.PixelWidth - 1));
-        cropY = Math.Clamp(cropY, 0, Math.Max(0, _capturedImage.PixelHeight - 1));
-        cropW = Math.Clamp(cropW, 0, _capturedImage.PixelWidth - cropX);
-        cropH = Math.Clamp(cropH, 0, _capturedImage.PixelHeight - cropY);
+        cropX = Math.Clamp(cropX, 0, Math.Max(0, sourceImage.PixelWidth - 1));
+        cropY = Math.Clamp(cropY, 0, Math.Max(0, sourceImage.PixelHeight - 1));
+        cropW = Math.Clamp(cropW, 0, sourceImage.PixelWidth - cropX);
+        cropH = Math.Clamp(cropH, 0, sourceImage.PixelHeight - cropY);
 
         if (cropW <= 0 || cropH <= 0)
         {
@@ -998,7 +1108,7 @@ internal sealed partial class SelectionOverlayWindow : Window
             return;
         }
 
-        var cropped = new CroppedBitmap(_capturedImage, new Int32Rect(cropX, cropY, cropW, cropH));
+        var cropped = new CroppedBitmap(sourceImage, new Int32Rect(cropX, cropY, cropW, cropH));
         cropped.Freeze();
 
         Win32.RECT physRect = _monitor.DipRectToPhysicalScreenRect(logicalRect);
