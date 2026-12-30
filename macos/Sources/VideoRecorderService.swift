@@ -165,94 +165,51 @@ private final class VideoStreamWriter: NSObject, SCStreamOutput, @unchecked Send
     }
 }
 
-struct WindowRecordingTarget {
-    let windowID: CGWindowID
-    /// 选区相对于该窗口左上角的局部裁剪矩形（单位 pt，nil 表示整窗录制）
-    let relativeSourceRect: CGRect?
-}
-
 @MainActor
 final class VideoRecorderService {
     private var stream: SCStream?
     private var writer: VideoStreamWriter?
     private let sampleQueue = DispatchQueue(label: "com.shift4.video.capture", qos: .userInitiated)
 
-    func startRecording(
-        screen: NSScreen,
-        globalRect: NSRect,
-        windowTarget: WindowRecordingTarget? = nil
-    ) async throws {
+    func startRecording(screen: NSScreen, globalRect: NSRect) async throws {
         guard ScreenCaptureService.hasPermission() else {
             ScreenCaptureService.requestPermission()
             throw VideoRecorderError.noPermission
         }
 
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        let backingScale = screen.backingScaleFactor
-        let maxDimension: CGFloat = 2560
-
-        let filter: SCContentFilter
-        let config = SCStreamConfiguration()
-        let outWidth: Int
-        let outHeight: Int
-
-        if let target = windowTarget,
-           let scWindow = content.windows.first(where: { $0.windowID == target.windowID }) {
-            // 独立应用窗口穿透录制：即使录制期间被其他窗口遮挡，画面依然仅保留干净的目标应用
-            filter = SCContentFilter(desktopIndependentWindow: scWindow)
-            config.ignoreShadowsSingleWindow = true
-
-            let winW = max(2, scWindow.frame.width)
-            let winH = max(2, scWindow.frame.height)
-            let captureW: CGFloat
-            let captureH: CGFloat
-
-            if let rel = target.relativeSourceRect {
-                let x = max(0, min(rel.minX, winW - 2))
-                let y = max(0, min(rel.minY, winH - 2))
-                let w = max(2, min(rel.width, winW - x))
-                let h = max(2, min(rel.height, winH - y))
-                config.sourceRect = CGRect(x: x, y: y, width: w, height: h)
-                captureW = w
-                captureH = h
-            } else {
-                captureW = winW
-                captureH = winH
-            }
-
-            let rawW = captureW * backingScale
-            let rawH = captureH * backingScale
-            let scale = min(1.0, maxDimension / max(rawW, rawH, 1))
-            outWidth = max(2, (Int(round(rawW * scale)) / 2) * 2)
-            outHeight = max(2, (Int(round(rawH * scale)) / 2) * 2)
-        } else {
-            guard let screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else {
-                throw VideoRecorderError.displayNotFound
-            }
-            guard let scDisplay = content.displays.first(where: { $0.displayID == screenNumber }) else {
-                throw VideoRecorderError.displayNotFound
-            }
-
-            // 排除 Shift4 自身窗口，确保录出的视频不含红框与悬浮控制条
-            let selfPID = ProcessInfo.processInfo.processIdentifier
-            let excludedApps = content.applications.filter { $0.processID == selfPID }
-            filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
-
-            // 将全局屏幕坐标（左下原点）转为当前显示器局部坐标（左上原点）
-            let localX = max(0, globalRect.minX - screen.frame.minX)
-            let localYBottom = max(0, globalRect.minY - screen.frame.minY)
-            let clampedW = min(globalRect.width, screen.frame.width - localX)
-            let clampedH = min(globalRect.height, screen.frame.height - localYBottom)
-            let sourceY = max(0, screen.frame.height - (localYBottom + clampedH))
-            config.sourceRect = CGRect(x: localX, y: sourceY, width: clampedW, height: clampedH)
-
-            let rawW = clampedW * backingScale
-            let rawH = clampedH * backingScale
-            let scale = min(1.0, maxDimension / max(rawW, rawH, 1))
-            outWidth = max(2, (Int(round(rawW * scale)) / 2) * 2)
-            outHeight = max(2, (Int(round(rawH * scale)) / 2) * 2)
+        guard let screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else {
+            throw VideoRecorderError.displayNotFound
         }
 
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let scDisplay = content.displays.first(where: { $0.displayID == screenNumber }) else {
+            throw VideoRecorderError.displayNotFound
+        }
+
+        // 排除 Shift4 自身窗口，确保录出的视频不含红框与悬浮控制条
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let excludedApps = content.applications.filter { $0.processID == selfPID }
+        let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+
+        // 将全局屏幕坐标（左下原点）转为当前显示器局部坐标（左上原点）
+        let localX = max(0, globalRect.minX - screen.frame.minX)
+        let localYBottom = max(0, globalRect.minY - screen.frame.minY)
+        let clampedW = min(globalRect.width, screen.frame.width - localX)
+        let clampedH = min(globalRect.height, screen.frame.height - localYBottom)
+        let sourceY = max(0, screen.frame.height - (localYBottom + clampedH))
+        let sourceRect = CGRect(x: localX, y: sourceY, width: clampedW, height: clampedH)
+
+        // Retina 高清输出（最高限制单边 2560px，且 H.264 要求宽高均为偶数）
+        let backingScale = screen.backingScaleFactor
+        let rawW = clampedW * backingScale
+        let rawH = clampedH * backingScale
+        let maxDimension: CGFloat = 2560
+        let scale = min(1.0, maxDimension / max(rawW, rawH, 1))
+        let outWidth = max(2, (Int(round(rawW * scale)) / 2) * 2)
+        let outHeight = max(2, (Int(round(rawH * scale)) / 2) * 2)
+
+        let config = SCStreamConfiguration()
+        config.sourceRect = sourceRect
         config.width = outWidth
         config.height = outHeight
         config.scalesToFit = true

@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.IO;
 using System.Threading;
@@ -43,7 +42,6 @@ public partial class App : Application
     private RecordingState _recordingState = RecordingState.Idle;
     private Win32.RECT _recordingPhysRect;
     private MonitorDisplayInfo? _recordingMonitor;
-    private WindowRecordingTarget? _recordingWindowTarget;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -247,14 +245,12 @@ public partial class App : Application
 
         try
         {
-            IReadOnlyList<WindowCandidate> windowCandidates = ScreenCaptureService.GetVisibleWindowCandidates(targetMonitor);
             BitmapSource captured = ScreenCaptureService.CaptureMonitor(targetMonitor);
             var overlay = new SelectionOverlayWindow(
                 targetMonitor,
                 captured,
-                windowCandidates,
                 onComplete: (croppedImage, capturePhysRect) => FinishCapture(croppedImage, capturePhysRect, targetMonitor),
-                onStartRecording: (physRect, windowTarget) => StartRecording(physRect, targetMonitor, windowTarget),
+                onStartRecording: physRect => StartRecording(physRect, targetMonitor),
                 onCancel: CancelCapture);
 
             _overlayWindow = overlay;
@@ -267,7 +263,7 @@ public partial class App : Application
         }
     }
 
-    private void StartRecording(Win32.RECT physicalRect, MonitorDisplayInfo monitor, WindowRecordingTarget? windowTarget)
+    private void StartRecording(Win32.RECT physicalRect, MonitorDisplayInfo monitor)
     {
         CloseOverlay();
         if (_recordingState != RecordingState.Idle) return;
@@ -275,7 +271,6 @@ public partial class App : Application
         _recordingState = RecordingState.CountingDown;
         _recordingPhysRect = physicalRect;
         _recordingMonitor = monitor;
-        _recordingWindowTarget = windowTarget;
         UpdateTrayStatus(RecordingState.CountingDown);
 
         var overlay = new RecordingOverlayController(
@@ -303,7 +298,7 @@ public partial class App : Application
 
         try
         {
-            recorder.StartRecording(rect, _recordingWindowTarget);
+            recorder.StartRecording(rect);
         }
         catch (Exception ex)
         {
@@ -382,7 +377,6 @@ public partial class App : Application
         _recordingOverlay = null;
         _videoRecorder = null;
         _recordingMonitor = null;
-        _recordingWindowTarget = null;
         _recordingState = RecordingState.Idle;
         UpdateTrayStatus(RecordingState.Idle);
     }

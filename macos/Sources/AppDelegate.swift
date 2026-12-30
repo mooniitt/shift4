@@ -21,7 +21,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var recordingState: RecordingState = .idle
     private var recordingRect: NSRect = .zero
     private var recordingScreen: NSScreen?
-    private var recordingWindowTarget: WindowRecordingTarget?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupStatusBar()
@@ -203,17 +202,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let windowCandidates = ScreenCaptureService.visibleWindowCandidates(on: targetScreen)
                 let capturedImage = try await ScreenCaptureService.captureScreen(targetScreen)
                 let overlay = SelectionOverlayWindow(
                     screen: targetScreen,
                     capturedImage: capturedImage,
-                    windowCandidates: windowCandidates,
                     onComplete: { [weak self] croppedImage, captureRect in
                         self?.finishCapture(with: croppedImage, in: captureRect, on: targetScreen)
                     },
-                    onStartRecording: { [weak self] globalRect, windowTarget in
-                        self?.startRecording(in: globalRect, on: targetScreen, windowTarget: windowTarget)
+                    onStartRecording: { [weak self] globalRect in
+                        self?.startRecording(in: globalRect, on: targetScreen)
                     },
                     onCancel: { [weak self] in
                         self?.cancelCapture()
@@ -231,14 +228,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func startRecording(in globalRect: NSRect, on screen: NSScreen, windowTarget: WindowRecordingTarget?) {
+    private func startRecording(in globalRect: NSRect, on screen: NSScreen) {
         closeOverlay()
         guard recordingState == .idle else { return }
 
         recordingState = .countingDown
         recordingRect = globalRect
         recordingScreen = screen
-        recordingWindowTarget = windowTarget
         updateStatusIcon(state: .countingDown)
 
         let overlay = RecordingOverlayController(
@@ -291,12 +287,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let recorder = VideoRecorderService()
         self.videoRecorder = recorder
         let rect = recordingRect
-        let windowTarget = recordingWindowTarget
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                try await recorder.startRecording(screen: screen, globalRect: rect, windowTarget: windowTarget)
+                try await recorder.startRecording(screen: screen, globalRect: rect)
                 // 若在异步启动期间用户已停止或取消录制，安全丢弃流与临时文件
                 if self.recordingState != .recording || self.videoRecorder !== recorder {
                     await recorder.cancelRecording()
@@ -351,7 +346,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         recordingOverlay = nil
         videoRecorder = nil
         recordingScreen = nil
-        recordingWindowTarget = nil
         recordingState = .idle
         updateStatusIcon(state: .idle)
     }

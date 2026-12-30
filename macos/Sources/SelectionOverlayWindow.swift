@@ -8,9 +8,8 @@ final class SelectionOverlayWindow: NSWindow {
     init(
         screen: NSScreen,
         capturedImage: CGImage,
-        windowCandidates: [WindowCandidate],
         onComplete: @escaping (CGImage, NSRect) -> Void,
-        onStartRecording: @escaping (NSRect, WindowRecordingTarget?) -> Void,
+        onStartRecording: @escaping (NSRect) -> Void,
         onCancel: @escaping () -> Void
     ) {
         super.init(
@@ -30,9 +29,7 @@ final class SelectionOverlayWindow: NSWindow {
 
         let view = SelectionOverlayView(
             frame: NSRect(origin: .zero, size: screen.frame.size),
-            screen: screen,
             capturedImage: capturedImage,
-            windowCandidates: windowCandidates,
             onComplete: onComplete,
             onStartRecording: onStartRecording,
             onCancel: onCancel
@@ -50,7 +47,6 @@ final class SelectionOverlayWindow: NSWindow {
         makeKeyAndOrderFront(nil)
         makeFirstResponder(selectionView)
         NSCursor.crosshair.set()
-        selectionView.refreshInitialHover()
     }
 }
 
@@ -195,23 +191,18 @@ private final class SelectionOverlayView: NSView {
 
     private enum BorderVisualState {
         case normal
-        case windowHover
         case dragHover
         case outsideReady
     }
 
-    private let targetScreen: NSScreen
     private let capturedImage: CGImage
-    private let windowCandidates: [WindowCandidate]
     private let onComplete: (CGImage, NSRect) -> Void
-    private let onStartRecording: (NSRect, WindowRecordingTarget?) -> Void
+    private let onStartRecording: (NSRect) -> Void
     private let onCancel: () -> Void
 
     // 纯 GPU CALayer 分层，避免任何全屏 CPU 重绘
     private let imageLayer = CALayer()
     private let dimLayer = CAShapeLayer()
-    private let isolatedWindowClipLayer = CALayer()
-    private let isolatedWindowImageLayer = CALayer()
     private let annotationContainerLayer = CALayer()
     private let outerBorderLayer = CAShapeLayer()
     private let innerBorderLayer = CAShapeLayer()
@@ -225,19 +216,10 @@ private final class SelectionOverlayView: NSView {
 
     private var mode: Mode = .selecting
 
-    // 框选与窗口自动吸附状态
+    // 框选状态
     private var startPoint: NSPoint?
     private var currentPoint: NSPoint?
     private var isDraggingSelection = false
-    private var hasPassedDragThreshold = false
-    private var hoveredWindow: WindowCandidate?
-    private var pressedWindow: WindowCandidate?
-
-    // 单窗口穿透遮挡状态（选中应用窗口后实时加载无遮挡独立图像）
-    private var lockedWindow: WindowCandidate?
-    private var isolatedWindowImage: CGImage?
-    private var isolatedImageTask: Task<CGImage?, Never>?
-    private var isCommitting = false
 
     // 选区边框拖动 / 四角缩放状态
     private var dragMode: SelectionDragMode?
@@ -253,16 +235,12 @@ private final class SelectionOverlayView: NSView {
 
     init(
         frame: NSRect,
-        screen: NSScreen,
         capturedImage: CGImage,
-        windowCandidates: [WindowCandidate],
         onComplete: @escaping (CGImage, NSRect) -> Void,
-        onStartRecording: @escaping (NSRect, WindowRecordingTarget?) -> Void,
+        onStartRecording: @escaping (NSRect) -> Void,
         onCancel: @escaping () -> Void
     ) {
-        self.targetScreen = screen
         self.capturedImage = capturedImage
-        self.windowCandidates = windowCandidates
         self.onComplete = onComplete
         self.onStartRecording = onStartRecording
         self.onCancel = onCancel
@@ -271,15 +249,6 @@ private final class SelectionOverlayView: NSView {
         setupSizeBadge()
         setupRecordButton()
         updateOverlay(for: nil)
-    }
-
-    func refreshInitialHover() {
-        guard case .selecting = mode, let window else { return }
-        let locInWindow = window.convertPoint(fromScreen: NSEvent.mouseLocation)
-        let loc = convert(locInWindow, from: nil)
-        if bounds.contains(loc) {
-            updateWindowHover(at: loc, force: true)
-        }
     }
 
     @available(*, unavailable)
@@ -318,13 +287,6 @@ private final class SelectionOverlayView: NSView {
         dimLayer.fillRule = .evenOdd
         dimLayer.fillColor = NSColor.black.withAlphaComponent(0.38).cgColor
         rootLayer.addSublayer(dimLayer)
-
-        // 2.5 独立窗口穿透预览层（仅在吸附并锁定应用窗口时展示，穿透前方遮挡窗口）
-        isolatedWindowClipLayer.masksToBounds = true
-        isolatedWindowClipLayer.isHidden = true
-        isolatedWindowImageLayer.contentsGravity = .resize
-        isolatedWindowClipLayer.addSublayer(isolatedWindowImageLayer)
-        rootLayer.addSublayer(isolatedWindowClipLayer)
 
         // 3. 箭头标注容器层（裁剪在选区范围内）
         annotationContainerLayer.masksToBounds = true
@@ -407,25 +369,9 @@ private final class SelectionOverlayView: NSView {
     }
 
     private func recordButtonClicked() {
-        guard case .annotating(let rect) = mode, !isCommitting else { return }
+        guard case .annotating(let rect) = mode else { return }
         let globalRect = window?.convertToScreen(rect) ?? rect
-        var target: WindowRecordingTarget?
-        if let locked = lockedWindow, isRectWithinWindow(rect, window: locked) {
-            let full = locked.fullRect
-            let isWholeWindow =
-                abs(rect.minX - full.minX) <= 2 &&
-                abs(rect.minY - full.minY) <= 2 &&
-                abs(rect.width - full.width) <= 2 &&
-                abs(rect.height - full.height) <= 2
-            let relRect: CGRect? = isWholeWindow ? nil : CGRect(
-                x: max(0, rect.minX - full.minX),
-                y: max(0, full.maxY - rect.maxY),
-                width: rect.width,
-                height: rect.height
-            )
-            target = WindowRecordingTarget(windowID: locked.windowID, relativeSourceRect: relRect)
-        }
-        onStartRecording(globalRect, target)
+        onStartRecording(globalRect)
     }
 
     private var currentSelectionRect: NSRect? {
@@ -571,102 +517,6 @@ private final class SelectionOverlayView: NSView {
     }
 
     private static let outsideReadyGreen = NSColor(srgbRed: 0.188, green: 0.820, blue: 0.345, alpha: 0.96).cgColor
-    private static let windowHoverBlue = NSColor(srgbRed: 0.039, green: 0.518, blue: 1.0, alpha: 0.96).cgColor
-    private static let defaultDashPattern: [NSNumber] = [6, 4]
-
-    private func hitTestWindow(at point: NSPoint) -> WindowCandidate? {
-        windowCandidates.first(where: { $0.visibleRect.contains(point) })
-    }
-
-    private func isRectWithinWindow(_ rect: NSRect, window: WindowCandidate) -> Bool {
-        window.fullRect.insetBy(dx: -2, dy: -2).contains(rect)
-    }
-
-    private func clearLockedWindow() {
-        lockedWindow = nil
-        isolatedWindowImage = nil
-        isolatedImageTask?.cancel()
-        isolatedImageTask = nil
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        isolatedWindowImageLayer.contents = nil
-        isolatedWindowClipLayer.isHidden = true
-        CATransaction.commit()
-    }
-
-    private func updateIsolatedWindowLayer(for rect: NSRect) {
-        guard let locked = lockedWindow, let img = isolatedWindowImage else {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            isolatedWindowClipLayer.isHidden = true
-            CATransaction.commit()
-            return
-        }
-
-        let full = locked.fullRect
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        isolatedWindowClipLayer.frame = rect
-        isolatedWindowImageLayer.contents = img
-        isolatedWindowImageLayer.frame = NSRect(
-            x: full.minX - rect.minX,
-            y: full.minY - rect.minY,
-            width: full.width,
-            height: full.height
-        )
-        isolatedWindowClipLayer.isHidden = false
-        CATransaction.commit()
-    }
-
-    private func updateWindowHover(at point: NSPoint, force: Bool = false) {
-        guard case .selecting = mode, !isDraggingSelection else { return }
-        let hit = hitTestWindow(at: point)
-        if !force, hit == hoveredWindow { return }
-        hoveredWindow = hit
-
-        if let hit {
-            updateBorderVisualState(.windowHover)
-            updateOverlay(for: hit.visibleRect, showBadge: true, showHandles: false)
-        } else {
-            updateBorderVisualState(.normal)
-            updateOverlay(for: nil, showBadge: false, showHandles: false)
-        }
-    }
-
-    private func enterAnnotatingMode(rect: NSRect, cursorPoint: NSPoint, windowCandidate: WindowCandidate? = nil) {
-        hoveredWindow = nil
-        pressedWindow = nil
-        hasPassedDragThreshold = false
-        clearLockedWindow()
-
-        mode = .annotating(rect)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        annotationContainerLayer.frame = rect
-        CATransaction.commit()
-        updateBorderVisualState(.normal)
-        updateOverlay(for: rect, showBadge: false, showHandles: true)
-        positionRecordButton(for: rect)
-        updateCursor(at: cursorPoint)
-
-        if let candidate = windowCandidate {
-            lockedWindow = candidate
-            let screen = targetScreen
-            let task = Task<CGImage?, Never> {
-                try? await ScreenCaptureService.captureWindow(windowID: candidate.windowID, on: screen)
-            }
-            isolatedImageTask = task
-            Task { @MainActor [weak self] in
-                let img = await task.value
-                guard let self,
-                      self.lockedWindow == candidate,
-                      case .annotating(let currentRect) = self.mode,
-                      let img else { return }
-                self.isolatedWindowImage = img
-                self.updateIsolatedWindowLayer(for: currentRect)
-            }
-        }
-    }
 
     private func updateBorderVisualState(_ state: BorderVisualState) {
         guard state != borderVisualState else { return }
@@ -675,8 +525,6 @@ private final class SelectionOverlayView: NSView {
         CATransaction.setAnimationDuration(0.14)
         switch state {
         case .normal:
-            innerBorderLayer.lineDashPattern = Self.defaultDashPattern
-            outerBorderLayer.lineDashPattern = Self.defaultDashPattern
             innerBorderLayer.lineWidth = 1.5
             innerBorderLayer.strokeColor = NSColor.white.withAlphaComponent(0.95).cgColor
             outerBorderLayer.lineWidth = 3.0
@@ -684,19 +532,7 @@ private final class SelectionOverlayView: NSView {
             for handle in cornerHandleLayers.values {
                 handle.strokeColor = NSColor.white.cgColor
             }
-        case .windowHover:
-            innerBorderLayer.lineDashPattern = nil
-            outerBorderLayer.lineDashPattern = nil
-            innerBorderLayer.lineWidth = 2.0
-            innerBorderLayer.strokeColor = Self.windowHoverBlue
-            outerBorderLayer.lineWidth = 3.8
-            outerBorderLayer.strokeColor = NSColor.black.withAlphaComponent(0.38).cgColor
-            for handle in cornerHandleLayers.values {
-                handle.strokeColor = NSColor.white.cgColor
-            }
         case .dragHover:
-            innerBorderLayer.lineDashPattern = Self.defaultDashPattern
-            outerBorderLayer.lineDashPattern = Self.defaultDashPattern
             innerBorderLayer.lineWidth = 2.0
             innerBorderLayer.strokeColor = NSColor.white.cgColor
             outerBorderLayer.lineWidth = 3.8
@@ -705,8 +541,6 @@ private final class SelectionOverlayView: NSView {
                 handle.strokeColor = NSColor.white.cgColor
             }
         case .outsideReady:
-            innerBorderLayer.lineDashPattern = Self.defaultDashPattern
-            outerBorderLayer.lineDashPattern = Self.defaultDashPattern
             innerBorderLayer.lineWidth = 2.0
             innerBorderLayer.strokeColor = Self.outsideReadyGreen
             outerBorderLayer.lineWidth = 3.8
@@ -721,7 +555,7 @@ private final class SelectionOverlayView: NSView {
     private func updateCursor(at point: NSPoint) {
         switch mode {
         case .selecting:
-            updateWindowHover(at: point)
+            updateBorderVisualState(.normal)
             updateHoveredCorner(nil)
             NSCursor.crosshair.set()
         case .annotating(let rect):
@@ -767,13 +601,11 @@ private final class SelectionOverlayView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard !isCommitting else { return }
         let loc = convert(event.locationInWindow, from: nil)
 
         switch mode {
         case .selecting:
-            let hitWindow = hoveredWindow ?? hitTestWindow(at: loc)
-            if event.clickCount == 2, hitWindow == nil {
+            if event.clickCount == 2 {
                 isDraggingSelection = false
                 let fullScreenRect = window?.frame ?? bounds
                 onComplete(capturedImage, fullScreenRect)
@@ -781,13 +613,8 @@ private final class SelectionOverlayView: NSView {
             }
             startPoint = loc
             currentPoint = loc
-            pressedWindow = hitWindow
-            hasPassedDragThreshold = false
             isDraggingSelection = true
-            if hitWindow == nil {
-                updateBorderVisualState(.normal)
-                updateOverlay(for: currentSelectionRect, showBadge: true)
-            }
+            updateOverlay(for: currentSelectionRect, showBadge: true)
 
         case .annotating(let rect):
             // 保护录制按钮区域，避免触发框外复制
@@ -840,21 +667,11 @@ private final class SelectionOverlayView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard !isCommitting else { return }
         let loc = convert(event.locationInWindow, from: nil)
 
         switch mode {
         case .selecting:
-            guard isDraggingSelection, let start = startPoint else { return }
-            if !hasPassedDragThreshold {
-                if hypot(loc.x - start.x, loc.y - start.y) >= 4 {
-                    hasPassedDragThreshold = true
-                    hoveredWindow = nil
-                    updateBorderVisualState(.normal)
-                } else {
-                    return
-                }
-            }
+            guard isDraggingSelection else { return }
             currentPoint = loc
             updateOverlay(for: currentSelectionRect, showBadge: true)
 
@@ -869,13 +686,6 @@ private final class SelectionOverlayView: NSView {
                     let movedRect = NSRect(origin: NSPoint(x: clampedX, y: clampedY), size: originRect.size)
 
                     mode = .annotating(movedRect)
-                    if let locked = lockedWindow {
-                        if isRectWithinWindow(movedRect, window: locked) {
-                            updateIsolatedWindowLayer(for: movedRect)
-                        } else {
-                            clearLockedWindow()
-                        }
-                    }
                     CATransaction.begin()
                     CATransaction.setDisableActions(true)
                     annotationContainerLayer.frame = movedRect
@@ -890,13 +700,6 @@ private final class SelectionOverlayView: NSView {
                     let dy = rect.minY - resizedRect.minY
 
                     mode = .annotating(resizedRect)
-                    if let locked = lockedWindow {
-                        if isRectWithinWindow(resizedRect, window: locked) {
-                            updateIsolatedWindowLayer(for: resizedRect)
-                        } else {
-                            clearLockedWindow()
-                        }
-                    }
                     CATransaction.begin()
                     CATransaction.setDisableActions(true)
                     annotationContainerLayer.frame = resizedRect
@@ -924,41 +727,31 @@ private final class SelectionOverlayView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard !isCommitting else { return }
         let loc = convert(event.locationInWindow, from: nil)
 
         switch mode {
         case .selecting:
             guard isDraggingSelection else { return }
             isDraggingSelection = false
-
-            if !hasPassedDragThreshold {
-                let clickedWindow = pressedWindow
-                startPoint = nil
-                currentPoint = nil
-                pressedWindow = nil
-                if let candidate = clickedWindow {
-                    enterAnnotatingMode(rect: candidate.visibleRect, cursorPoint: loc, windowCandidate: candidate)
-                } else {
-                    updateWindowHover(at: loc, force: true)
-                }
-                return
-            }
-
             currentPoint = loc
-            pressedWindow = nil
-            hasPassedDragThreshold = false
 
             guard let rect = currentSelectionRect, rect.width >= 4, rect.height >= 4 else {
                 // 未拖出有效选区时保留在截屏态，以便识别随后的快速双击或重新拖拽
                 startPoint = nil
                 currentPoint = nil
-                updateWindowHover(at: loc, force: true)
+                updateOverlay(for: nil, showBadge: false)
                 return
             }
 
-            // 框选完成，进入标注/确认态，并在选区正上方展示极简“录屏”按钮与四角控制柄
-            enterAnnotatingMode(rect: rect, cursorPoint: loc, windowCandidate: nil)
+            // 框选完成，进入标注/确认态，并在选区正上方展示极简“录制”按钮与四角控制柄
+            mode = .annotating(rect)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            annotationContainerLayer.frame = rect
+            CATransaction.commit()
+            updateOverlay(for: rect, showBadge: false, showHandles: true)
+            positionRecordButton(for: rect)
+            updateCursor(at: loc)
 
         case .annotating(let rect):
             if let currentDrag = dragMode {
@@ -1019,57 +812,19 @@ private final class SelectionOverlayView: NSView {
     }
 
     private func commitAndComplete(rect: NSRect) {
-        guard !isCommitting else { return }
-        isCommitting = true
+        let scaleX = CGFloat(capturedImage.width) / bounds.width
+        let scaleY = CGFloat(capturedImage.height) / bounds.height
+        let cropRect = CGRect(
+            x: rect.minX * scaleX,
+            y: (bounds.height - rect.maxY) * scaleY,
+            width: rect.width * scaleX,
+            height: rect.height * scaleY
+        ).integral
 
-        if let locked = lockedWindow, isRectWithinWindow(rect, window: locked) {
-            if let img = isolatedWindowImage {
-                finalizeCommit(rect: rect, lockedWindow: locked, isolatedImage: img)
-                return
-            }
-            if let pendingTask = isolatedImageTask {
-                Task { @MainActor [weak self] in
-                    let img = await pendingTask.value
-                    self?.finalizeCommit(rect: rect, lockedWindow: locked, isolatedImage: img)
-                }
-                return
-            }
-        }
+        let imageBounds = CGRect(x: 0, y: 0, width: capturedImage.width, height: capturedImage.height)
+        let clampedRect = cropRect.intersection(imageBounds)
 
-        finalizeCommit(rect: rect, lockedWindow: nil, isolatedImage: nil)
-    }
-
-    private func finalizeCommit(rect: NSRect, lockedWindow: WindowCandidate?, isolatedImage: CGImage?) {
-        let cropped: CGImage?
-        if let locked = lockedWindow, let isolated = isolatedImage {
-            let full = locked.fullRect
-            let scaleX = CGFloat(isolated.width) / max(full.width, 1)
-            let scaleY = CGFloat(isolated.height) / max(full.height, 1)
-            let cropRect = CGRect(
-                x: (rect.minX - full.minX) * scaleX,
-                y: (full.maxY - rect.maxY) * scaleY,
-                width: rect.width * scaleX,
-                height: rect.height * scaleY
-            ).integral
-            let imgBounds = CGRect(x: 0, y: 0, width: isolated.width, height: isolated.height)
-            let clamped = cropRect.intersection(imgBounds)
-            cropped = clamped.isEmpty ? nil : isolated.cropping(to: clamped)
-        } else {
-            let scaleX = CGFloat(capturedImage.width) / bounds.width
-            let scaleY = CGFloat(capturedImage.height) / bounds.height
-            let cropRect = CGRect(
-                x: rect.minX * scaleX,
-                y: (bounds.height - rect.maxY) * scaleY,
-                width: rect.width * scaleX,
-                height: rect.height * scaleY
-            ).integral
-
-            let imageBounds = CGRect(x: 0, y: 0, width: capturedImage.width, height: capturedImage.height)
-            let clampedRect = cropRect.intersection(imageBounds)
-            cropped = clampedRect.isEmpty ? nil : capturedImage.cropping(to: clampedRect)
-        }
-
-        guard let cropped else {
+        guard !clampedRect.isEmpty, let cropped = capturedImage.cropping(to: clampedRect) else {
             onCancel()
             return
         }

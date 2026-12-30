@@ -16,25 +16,9 @@ internal sealed class VideoRecorderException : Exception
     }
 }
 
-internal readonly struct WindowRecordingTarget
-{
-    public IntPtr Hwnd { get; }
-    /// <summary>选区左边界相对窗口视觉左边界（DWMWA_EXTENDED_FRAME_BOUNDS）的物理像素偏移。</summary>
-    public int OffsetFromExtendedLeft { get; }
-    /// <summary>选区上边界相对窗口视觉上边界的物理像素偏移。</summary>
-    public int OffsetFromExtendedTop { get; }
-
-    public WindowRecordingTarget(IntPtr hwnd, int offsetLeft, int offsetTop)
-    {
-        Hwnd = hwnd;
-        OffsetFromExtendedLeft = Math.Max(0, offsetLeft);
-        OffsetFromExtendedTop = Math.Max(0, offsetTop);
-    }
-}
-
 /// <summary>
 /// 零第三方依赖的 30fps H.264 MP4 区域录屏服务：
-/// - 支持独立应用窗口穿透遮挡录制（PrintWindow + PW_RENDERFULLCONTENT）及普通屏幕区域录制（BitBlt）
+/// - 基于 GDI BitBlt/StretchBlt + Media Foundation IMFSinkWriter 原生编码
 /// - 配合 WDA_EXCLUDEFROMCAPTURE 自动排除 Shift4 自身红框与悬浮控制条
 /// - 包含真实鼠标光标绘制，自动限制最高单边 2560px 且强制偶数尺寸
 /// </summary>
@@ -50,7 +34,7 @@ internal sealed class VideoRecorderService
     private string? _outputPath;
     private volatile bool _isCancelRequested;
 
-    public void StartRecording(Win32.RECT physicalRect, WindowRecordingTarget? windowTarget = null)
+    public void StartRecording(Win32.RECT physicalRect)
     {
         if (_captureThread != null)
         {
@@ -82,7 +66,6 @@ internal sealed class VideoRecorderService
         {
             RunCaptureLoop(
                 physicalRect,
-                windowTarget,
                 outWidth,
                 outHeight,
                 outputPath,
@@ -170,7 +153,6 @@ internal sealed class VideoRecorderService
 
     private void RunCaptureLoop(
         Win32.RECT captureRect,
-        WindowRecordingTarget? windowTarget,
         int outWidth,
         int outHeight,
         string outputPath,
@@ -187,14 +169,6 @@ internal sealed class VideoRecorderService
         IntPtr dibBitmap = IntPtr.Zero;
         IntPtr oldBitmap = IntPtr.Zero;
         IntPtr dibBits = IntPtr.Zero;
-
-        // 独立窗口穿透捕获复用缓冲
-        IntPtr winDc = IntPtr.Zero;
-        IntPtr winBmp = IntPtr.Zero;
-        IntPtr winOld = IntPtr.Zero;
-        int winBufW = 0;
-        int winBufH = 0;
-
         int writtenFrames = 0;
 
         try
@@ -260,30 +234,8 @@ internal sealed class VideoRecorderService
                     sampleTimeHns = lastTimestampHns + 10_000; // 保证单调递增（至少 +1ms）
                 }
 
-                bool bltOk = false;
-                Win32.RECT cursorOriginRect = captureRect;
-
-                if (windowTarget.HasValue &&
-                    TryCaptureWindowFrame(
-                        windowTarget.Value,
-                        screenDc,
-                        memDc,
-                        captureRect.Width,
-                        captureRect.Height,
-                        outWidth,
-                        outHeight,
-                        needsScaling,
-                        ref winDc,
-                        ref winBmp,
-                        ref winOld,
-                        ref winBufW,
-                        ref winBufH,
-                        out Win32.RECT liveWindowCropRect))
-                {
-                    bltOk = true;
-                    cursorOriginRect = liveWindowCropRect;
-                }
-                else if (needsScaling)
+                bool bltOk;
+                if (needsScaling)
                 {
                     bltOk = Win32.StretchBlt(
                         memDc,
@@ -314,7 +266,7 @@ internal sealed class VideoRecorderService
 
                 if (bltOk)
                 {
-                    DrawCursorOntoDc(memDc, cursorOriginRect, outWidth, outHeight);
+                    DrawCursorOntoDc(memDc, captureRect, outWidth, outHeight);
                     WriteFrameToSink(writer, streamIndex, dibBits, frameBytes, sampleTimeHns);
                     lastTimestampHns = sampleTimeHns;
                     writtenFrames++;
@@ -381,19 +333,6 @@ internal sealed class VideoRecorderService
         {
             ReleaseCom(ref writer);
 
-            if (winOld != IntPtr.Zero && winDc != IntPtr.Zero)
-            {
-                Win32.SelectObject(winDc, winOld);
-            }
-            if (winBmp != IntPtr.Zero)
-            {
-                Win32.DeleteObject(winBmp);
-            }
-            if (winDc != IntPtr.Zero)
-            {
-                Win32.DeleteDC(winDc);
-            }
-
             if (oldBitmap != IntPtr.Zero && memDc != IntPtr.Zero)
             {
                 Win32.SelectObject(memDc, oldBitmap);
@@ -415,95 +354,6 @@ internal sealed class VideoRecorderService
                 MediaFoundation.MFShutdown();
             }
         }
-    }
-
-    private static bool TryCaptureWindowFrame(
-        WindowRecordingTarget target,
-        IntPtr screenDc,
-        IntPtr targetMemDc,
-        int desiredCaptureW,
-        int desiredCaptureH,
-        int outWidth,
-        int outHeight,
-        bool needsScaling,
-        ref IntPtr winDc,
-        ref IntPtr winBmp,
-        ref IntPtr winOld,
-        ref int winBufW,
-        ref int winBufH,
-        out Win32.RECT liveWindowCropRect)
-    {
-        liveWindowCropRect = default;
-        if (!Win32.IsWindow(target.Hwnd) || !Win32.IsWindowVisible(target.Hwnd) || Win32.IsIconic(target.Hwnd))
-        {
-            return false;
-        }
-        if (!Win32.GetWindowRect(target.Hwnd, out Win32.RECT rawRect))
-        {
-            return false;
-        }
-
-        int rawW = rawRect.Width;
-        int rawH = rawRect.Height;
-        if (rawW <= 0 || rawH <= 0) return false;
-
-        Win32.RECT extRect;
-        if (Win32.DwmGetWindowAttribute(target.Hwnd, Win32.DWMWA_EXTENDED_FRAME_BOUNDS, out extRect, Marshal.SizeOf<Win32.RECT>()) != 0)
-        {
-            extRect = rawRect;
-        }
-
-        if (winDc == IntPtr.Zero)
-        {
-            winDc = Win32.CreateCompatibleDC(screenDc);
-            if (winDc == IntPtr.Zero) return false;
-        }
-
-        if (winBmp == IntPtr.Zero || winBufW != rawW || winBufH != rawH)
-        {
-            if (winOld != IntPtr.Zero)
-            {
-                Win32.SelectObject(winDc, winOld);
-                winOld = IntPtr.Zero;
-            }
-            if (winBmp != IntPtr.Zero)
-            {
-                Win32.DeleteObject(winBmp);
-                winBmp = IntPtr.Zero;
-            }
-            winBmp = Win32.CreateCompatibleBitmap(screenDc, rawW, rawH);
-            if (winBmp == IntPtr.Zero) return false;
-            winOld = Win32.SelectObject(winDc, winBmp);
-            winBufW = rawW;
-            winBufH = rawH;
-        }
-
-        if (!Win32.PrintWindow(target.Hwnd, winDc, Win32.PW_RENDERFULLCONTENT))
-        {
-            return false;
-        }
-
-        int srcX = Math.Clamp((extRect.Left - rawRect.Left) + target.OffsetFromExtendedLeft, 0, Math.Max(0, rawW - 1));
-        int srcY = Math.Clamp((extRect.Top - rawRect.Top) + target.OffsetFromExtendedTop, 0, Math.Max(0, rawH - 1));
-        int srcW = Math.Clamp(desiredCaptureW, 1, rawW - srcX);
-        int srcH = Math.Clamp(desiredCaptureH, 1, rawH - srcY);
-
-        liveWindowCropRect = new Win32.RECT
-        {
-            Left = rawRect.Left + srcX,
-            Top = rawRect.Top + srcY,
-            Right = rawRect.Left + srcX + srcW,
-            Bottom = rawRect.Top + srcY + srcH
-        };
-
-        if (needsScaling || srcW != outWidth || srcH != outHeight)
-        {
-            Win32.SetStretchBltMode(targetMemDc, Win32.HALFTONE);
-            Win32.SetBrushOrgEx(targetMemDc, 0, 0, IntPtr.Zero);
-            return Win32.StretchBlt(targetMemDc, 0, 0, outWidth, outHeight, winDc, srcX, srcY, srcW, srcH, Win32.SRCCOPY);
-        }
-
-        return Win32.BitBlt(targetMemDc, 0, 0, outWidth, outHeight, winDc, srcX, srcY, Win32.SRCCOPY);
     }
 
     private static (MediaFoundation.IMFSinkWriter Writer, uint StreamIndex) CreateSinkWriterWithFallback(
