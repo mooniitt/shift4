@@ -202,10 +202,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
+                let windowRects = ScreenCaptureService.visibleWindowRects(on: targetScreen)
                 let capturedImage = try await ScreenCaptureService.captureScreen(targetScreen)
                 let overlay = SelectionOverlayWindow(
                     screen: targetScreen,
                     capturedImage: capturedImage,
+                    windowRects: windowRects,
                     onComplete: { [weak self] croppedImage, captureRect in
                         self?.finishCapture(with: croppedImage, in: captureRect, on: targetScreen)
                     },

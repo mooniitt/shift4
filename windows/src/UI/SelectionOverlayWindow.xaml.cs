@@ -39,18 +39,22 @@ internal sealed partial class SelectionOverlayWindow : Window
     private enum BorderVisualState
     {
         Normal,
+        WindowHover,
         DragHover,
         OutsideReady
     }
 
     private static readonly Color OutsideReadyGreen = Color.FromArgb(245, 0x30, 0xD1, 0x58);
+    private static readonly Color WindowHoverBlue = Color.FromArgb(245, 0x0A, 0x84, 0xFF);
     private static readonly Color NormalInnerWhite = Color.FromArgb(242, 255, 255, 255);
     private static readonly Color NormalOuterBlack = Color.FromArgb(107, 0, 0, 0);
+    private static readonly Color WindowHoverOuterBlack = Color.FromArgb(97, 0, 0, 0);
     private static readonly Color HoverOuterBlack = Color.FromArgb(143, 0, 0, 0);
     private static readonly Color OutsideOuterBlack = Color.FromArgb(115, 0, 0, 0);
 
     private readonly MonitorDisplayInfo _monitor;
     private readonly BitmapSource _capturedImage;
+    private readonly IReadOnlyList<Rect> _windowRects;
     private readonly Action<BitmapSource, Win32.RECT> _onComplete;
     private readonly Action<Win32.RECT> _onStartRecording;
     private readonly Action _onCancel;
@@ -61,10 +65,13 @@ internal sealed partial class SelectionOverlayWindow : Window
     private OverlayMode _mode = OverlayMode.Selecting;
     private Rect _selectionRect = Rect.Empty;
 
-    // 框选拖拽状态
+    // 框选与窗口自动吸附状态
     private Point? _selectStart;
     private Point? _selectCurrent;
     private bool _isDraggingSelection;
+    private bool _hasPassedDragThreshold;
+    private Rect? _hoveredWindowRect;
+    private Rect? _pressedWindowRect;
 
     // 选区平移 / 四角缩放状态
     private DragKind _dragKind = DragKind.None;
@@ -87,6 +94,7 @@ internal sealed partial class SelectionOverlayWindow : Window
     internal SelectionOverlayWindow(
         MonitorDisplayInfo monitor,
         BitmapSource capturedImage,
+        IReadOnlyList<Rect> windowRects,
         Action<BitmapSource, Win32.RECT> onComplete,
         Action<Win32.RECT> onStartRecording,
         Action onCancel)
@@ -95,6 +103,7 @@ internal sealed partial class SelectionOverlayWindow : Window
 
         _monitor = monitor;
         _capturedImage = capturedImage;
+        _windowRects = windowRects;
         _onComplete = onComplete;
         _onStartRecording = onStartRecording;
         _onCancel = onCancel;
@@ -139,6 +148,7 @@ internal sealed partial class SelectionOverlayWindow : Window
             Cursor = Cursors.Cross;
             Focus();
             Keyboard.Focus(this);
+            RefreshInitialHover();
         };
 
         RootGrid.MouseMove += OnRootMouseMove;
@@ -452,6 +462,65 @@ internal sealed partial class SelectionOverlayWindow : Window
         ApplyBorderStyle(state);
     }
 
+    private void RefreshInitialHover()
+    {
+        if (_mode != OverlayMode.Selecting) return;
+        if (!Win32.GetCursorPos(out Win32.POINT pt)) return;
+
+        var loc = new Point(
+            (pt.X - _monitor.MonitorBounds.Left) / _monitor.ScaleX,
+            (pt.Y - _monitor.MonitorBounds.Top) / _monitor.ScaleY);
+        if (BoundsRect.Contains(loc))
+        {
+            UpdateWindowHover(loc, force: true);
+        }
+    }
+
+    private Rect? HitTestWindow(Point pt)
+    {
+        for (int i = 0; i < _windowRects.Count; i++)
+        {
+            if (_windowRects[i].Contains(pt))
+            {
+                return _windowRects[i];
+            }
+        }
+        return null;
+    }
+
+    private void UpdateWindowHover(Point pt, bool force = false)
+    {
+        if (_mode != OverlayMode.Selecting || _isDraggingSelection) return;
+        Rect? hit = HitTestWindow(pt);
+        if (!force && hit == _hoveredWindowRect) return;
+        _hoveredWindowRect = hit;
+
+        if (hit.HasValue)
+        {
+            UpdateBorderVisualState(BorderVisualState.WindowHover);
+            UpdateOverlay(hit.Value, showBadge: true, showHandles: false);
+        }
+        else
+        {
+            UpdateBorderVisualState(BorderVisualState.Normal);
+            UpdateOverlay(null, showBadge: false, showHandles: false);
+        }
+    }
+
+    private void EnterAnnotatingMode(Rect rect, Point cursorPoint)
+    {
+        _hoveredWindowRect = null;
+        _pressedWindowRect = null;
+        _hasPassedDragThreshold = false;
+        _selectionRect = rect;
+        _mode = OverlayMode.Annotating;
+        SyncAnnotationContainer(rect);
+        UpdateBorderVisualState(BorderVisualState.Normal);
+        UpdateOverlay(rect, showBadge: false, showHandles: true);
+        PositionRecordButton(rect);
+        UpdateCursorAndHoverState(cursorPoint);
+    }
+
     private void ApplyBorderStyle(BorderVisualState state)
     {
         double outerW;
@@ -459,9 +528,18 @@ internal sealed partial class SelectionOverlayWindow : Window
         Color outerColor;
         Color innerColor;
         Color handleColor;
+        bool dashed = true;
 
         switch (state)
         {
+            case BorderVisualState.WindowHover:
+                outerW = 3.8;
+                innerW = 2.0;
+                outerColor = WindowHoverOuterBlack;
+                innerColor = WindowHoverBlue;
+                handleColor = Colors.White;
+                dashed = false;
+                break;
             case BorderVisualState.DragHover:
                 outerW = 3.8;
                 innerW = 2.0;
@@ -489,11 +567,11 @@ internal sealed partial class SelectionOverlayWindow : Window
         // WPF StrokeDashArray 单位为线宽倍数；按 6/w 与 4/w 换算以保证内外圈虚线段像素级精准对齐
         OuterBorderRect.StrokeThickness = outerW;
         OuterBorderRect.Stroke = new SolidColorBrush(outerColor);
-        OuterBorderRect.StrokeDashArray = new DoubleCollection { 6.0 / outerW, 4.0 / outerW };
+        OuterBorderRect.StrokeDashArray = dashed ? new DoubleCollection { 6.0 / outerW, 4.0 / outerW } : new DoubleCollection();
 
         InnerBorderRect.StrokeThickness = innerW;
         InnerBorderRect.Stroke = new SolidColorBrush(innerColor);
-        InnerBorderRect.StrokeDashArray = new DoubleCollection { 6.0 / innerW, 4.0 / innerW };
+        InnerBorderRect.StrokeDashArray = dashed ? new DoubleCollection { 6.0 / innerW, 4.0 / innerW } : new DoubleCollection();
 
         var handleBrush = new SolidColorBrush(handleColor);
         foreach (Path handle in _cornerHandles.Values)
@@ -506,7 +584,7 @@ internal sealed partial class SelectionOverlayWindow : Window
     {
         if (_mode == OverlayMode.Selecting)
         {
-            UpdateBorderVisualState(BorderVisualState.Normal);
+            UpdateWindowHover(pt);
             UpdateHoveredCorner(null);
             Cursor = Cursors.Cross;
             return;
@@ -612,7 +690,8 @@ internal sealed partial class SelectionOverlayWindow : Window
 
         if (_mode == OverlayMode.Selecting)
         {
-            if (e.ClickCount == 2)
+            Rect? hitWindow = _hoveredWindowRect ?? HitTestWindow(loc);
+            if (e.ClickCount == 2 && !hitWindow.HasValue)
             {
                 _isDraggingSelection = false;
                 _isClosingOrFinished = true;
@@ -622,9 +701,15 @@ internal sealed partial class SelectionOverlayWindow : Window
 
             _selectStart = loc;
             _selectCurrent = loc;
+            _pressedWindowRect = hitWindow;
+            _hasPassedDragThreshold = false;
             _isDraggingSelection = true;
             RootGrid.CaptureMouse();
-            UpdateOverlay(CurrentDraggingSelectionRect, showBadge: true, showHandles: false);
+            if (!hitWindow.HasValue)
+            {
+                UpdateBorderVisualState(BorderVisualState.Normal);
+                UpdateOverlay(CurrentDraggingSelectionRect, showBadge: true, showHandles: false);
+            }
             return;
         }
 
@@ -692,8 +777,23 @@ internal sealed partial class SelectionOverlayWindow : Window
 
         if (_mode == OverlayMode.Selecting)
         {
-            if (_isDraggingSelection && e.LeftButton == MouseButtonState.Pressed)
+            if (_isDraggingSelection && e.LeftButton == MouseButtonState.Pressed && _selectStart.HasValue)
             {
+                if (!_hasPassedDragThreshold)
+                {
+                    double dx = loc.X - _selectStart.Value.X;
+                    double dy = loc.Y - _selectStart.Value.Y;
+                    if (Math.Sqrt(dx * dx + dy * dy) >= 4.0)
+                    {
+                        _hasPassedDragThreshold = true;
+                        _hoveredWindowRect = null;
+                        UpdateBorderVisualState(BorderVisualState.Normal);
+                    }
+                    else
+                    {
+                        return;
+                    }
+                }
                 _selectCurrent = loc;
                 UpdateOverlay(CurrentDraggingSelectionRect, showBadge: true, showHandles: false);
             }
@@ -764,23 +864,38 @@ internal sealed partial class SelectionOverlayWindow : Window
         {
             if (!_isDraggingSelection) return;
             _isDraggingSelection = false;
+
+            if (!_hasPassedDragThreshold)
+            {
+                Rect? clickedWindow = _pressedWindowRect;
+                _selectStart = null;
+                _selectCurrent = null;
+                _pressedWindowRect = null;
+                if (clickedWindow.HasValue)
+                {
+                    EnterAnnotatingMode(clickedWindow.Value, loc);
+                }
+                else
+                {
+                    UpdateWindowHover(loc, force: true);
+                }
+                return;
+            }
+
             _selectCurrent = loc;
+            _pressedWindowRect = null;
+            _hasPassedDragThreshold = false;
 
             Rect? maybeRect = CurrentDraggingSelectionRect;
             if (!maybeRect.HasValue || maybeRect.Value.Width < 4 || maybeRect.Value.Height < 4)
             {
                 _selectStart = null;
                 _selectCurrent = null;
-                UpdateOverlay(null, showBadge: false, showHandles: false);
+                UpdateWindowHover(loc, force: true);
                 return;
             }
 
-            _selectionRect = maybeRect.Value;
-            _mode = OverlayMode.Annotating;
-            SyncAnnotationContainer(_selectionRect);
-            UpdateOverlay(_selectionRect, showBadge: false, showHandles: true);
-            PositionRecordButton(_selectionRect);
-            UpdateCursorAndHoverState(loc);
+            EnterAnnotatingMode(maybeRect.Value, loc);
             return;
         }
 

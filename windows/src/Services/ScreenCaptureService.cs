@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media.Imaging;
@@ -48,6 +50,92 @@ internal static class ScreenCaptureService
         }
 
         return new MonitorDisplayInfo(info.rcMonitor, info.rcWork, scaleX, scaleY);
+    }
+
+    /// <summary>
+    /// 按 Z-order（从前到后）枚举目标显示器上的可见应用窗口，精准剔除 Win10/11 不可见阴影边与 UWP 挂起窗，
+    /// 并换算为该显示器覆盖层的局部 DIP 坐标。
+    /// </summary>
+    public static IReadOnlyList<Rect> GetVisibleWindowRects(MonitorDisplayInfo monitor)
+    {
+        var results = new List<Rect>();
+        uint selfPid = (uint)Environment.ProcessId;
+        var classBuf = new StringBuilder(128);
+        Win32.RECT monBounds = monitor.MonitorBounds;
+
+        Win32.EnumWindows((hwnd, _) =>
+        {
+            if (!Win32.IsWindowVisible(hwnd) || Win32.IsIconic(hwnd))
+            {
+                return true;
+            }
+
+            Win32.GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid == selfPid)
+            {
+                return true;
+            }
+
+            int exStyle = Win32.GetWindowLong(hwnd, Win32.GWL_EXSTYLE);
+            if ((exStyle & Win32.WS_EX_TOOLWINDOW) != 0)
+            {
+                return true;
+            }
+
+            // 过滤被 DWM 隐藏的 UWP / 其他虚拟桌面挂起窗口
+            if (Win32.DwmGetWindowAttribute(hwnd, Win32.DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+            {
+                return true;
+            }
+
+            classBuf.Clear();
+            int len = Win32.GetClassName(hwnd, classBuf, classBuf.Capacity);
+            if (len > 0)
+            {
+                string cls = classBuf.ToString();
+                if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd")
+                {
+                    return true;
+                }
+            }
+
+            Win32.RECT winRect;
+            int dwmHr = Win32.DwmGetWindowAttribute(
+                hwnd,
+                Win32.DWMWA_EXTENDED_FRAME_BOUNDS,
+                out winRect,
+                Marshal.SizeOf<Win32.RECT>());
+            if (dwmHr != 0 && !Win32.GetWindowRect(hwnd, out winRect))
+            {
+                return true;
+            }
+
+            if (winRect.Width < 40 || winRect.Height < 40)
+            {
+                return true;
+            }
+
+            int left = Math.Max(winRect.Left, monBounds.Left);
+            int top = Math.Max(winRect.Top, monBounds.Top);
+            int right = Math.Min(winRect.Right, monBounds.Right);
+            int bottom = Math.Min(winRect.Bottom, monBounds.Bottom);
+            int clippedW = right - left;
+            int clippedH = bottom - top;
+            if (clippedW < 24 || clippedH < 24)
+            {
+                return true;
+            }
+
+            results.Add(new Rect(
+                (left - monBounds.Left) / monitor.ScaleX,
+                (top - monBounds.Top) / monitor.ScaleY,
+                clippedW / monitor.ScaleX,
+                clippedH / monitor.ScaleY));
+
+            return true;
+        }, IntPtr.Zero);
+
+        return results;
     }
 
     /// <summary>

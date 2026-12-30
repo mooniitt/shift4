@@ -8,6 +8,7 @@ final class SelectionOverlayWindow: NSWindow {
     init(
         screen: NSScreen,
         capturedImage: CGImage,
+        windowRects: [NSRect],
         onComplete: @escaping (CGImage, NSRect) -> Void,
         onStartRecording: @escaping (NSRect) -> Void,
         onCancel: @escaping () -> Void
@@ -30,6 +31,7 @@ final class SelectionOverlayWindow: NSWindow {
         let view = SelectionOverlayView(
             frame: NSRect(origin: .zero, size: screen.frame.size),
             capturedImage: capturedImage,
+            windowRects: windowRects,
             onComplete: onComplete,
             onStartRecording: onStartRecording,
             onCancel: onCancel
@@ -47,6 +49,7 @@ final class SelectionOverlayWindow: NSWindow {
         makeKeyAndOrderFront(nil)
         makeFirstResponder(selectionView)
         NSCursor.crosshair.set()
+        selectionView.refreshInitialHover()
     }
 }
 
@@ -191,11 +194,13 @@ private final class SelectionOverlayView: NSView {
 
     private enum BorderVisualState {
         case normal
+        case windowHover
         case dragHover
         case outsideReady
     }
 
     private let capturedImage: CGImage
+    private let windowRects: [NSRect]
     private let onComplete: (CGImage, NSRect) -> Void
     private let onStartRecording: (NSRect) -> Void
     private let onCancel: () -> Void
@@ -216,10 +221,13 @@ private final class SelectionOverlayView: NSView {
 
     private var mode: Mode = .selecting
 
-    // 框选状态
+    // 框选与窗口自动吸附状态
     private var startPoint: NSPoint?
     private var currentPoint: NSPoint?
     private var isDraggingSelection = false
+    private var hasPassedDragThreshold = false
+    private var hoveredWindowRect: NSRect?
+    private var pressedWindowRect: NSRect?
 
     // 选区边框拖动 / 四角缩放状态
     private var dragMode: SelectionDragMode?
@@ -236,11 +244,13 @@ private final class SelectionOverlayView: NSView {
     init(
         frame: NSRect,
         capturedImage: CGImage,
+        windowRects: [NSRect],
         onComplete: @escaping (CGImage, NSRect) -> Void,
         onStartRecording: @escaping (NSRect) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.capturedImage = capturedImage
+        self.windowRects = windowRects
         self.onComplete = onComplete
         self.onStartRecording = onStartRecording
         self.onCancel = onCancel
@@ -249,6 +259,15 @@ private final class SelectionOverlayView: NSView {
         setupSizeBadge()
         setupRecordButton()
         updateOverlay(for: nil)
+    }
+
+    func refreshInitialHover() {
+        guard case .selecting = mode, let window else { return }
+        let locInWindow = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+        let loc = convert(locInWindow, from: nil)
+        if bounds.contains(loc) {
+            updateWindowHover(at: loc, force: true)
+        }
     }
 
     @available(*, unavailable)
@@ -517,6 +536,42 @@ private final class SelectionOverlayView: NSView {
     }
 
     private static let outsideReadyGreen = NSColor(srgbRed: 0.188, green: 0.820, blue: 0.345, alpha: 0.96).cgColor
+    private static let windowHoverBlue = NSColor(srgbRed: 0.039, green: 0.518, blue: 1.0, alpha: 0.96).cgColor
+    private static let defaultDashPattern: [NSNumber] = [6, 4]
+
+    private func hitTestWindow(at point: NSPoint) -> NSRect? {
+        windowRects.first(where: { $0.contains(point) })
+    }
+
+    private func updateWindowHover(at point: NSPoint, force: Bool = false) {
+        guard case .selecting = mode, !isDraggingSelection else { return }
+        let hit = hitTestWindow(at: point)
+        if !force, hit == hoveredWindowRect { return }
+        hoveredWindowRect = hit
+
+        if let hit {
+            updateBorderVisualState(.windowHover)
+            updateOverlay(for: hit, showBadge: true, showHandles: false)
+        } else {
+            updateBorderVisualState(.normal)
+            updateOverlay(for: nil, showBadge: false, showHandles: false)
+        }
+    }
+
+    private func enterAnnotatingMode(rect: NSRect, cursorPoint: NSPoint) {
+        hoveredWindowRect = nil
+        pressedWindowRect = nil
+        hasPassedDragThreshold = false
+        mode = .annotating(rect)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        annotationContainerLayer.frame = rect
+        CATransaction.commit()
+        updateBorderVisualState(.normal)
+        updateOverlay(for: rect, showBadge: false, showHandles: true)
+        positionRecordButton(for: rect)
+        updateCursor(at: cursorPoint)
+    }
 
     private func updateBorderVisualState(_ state: BorderVisualState) {
         guard state != borderVisualState else { return }
@@ -525,6 +580,8 @@ private final class SelectionOverlayView: NSView {
         CATransaction.setAnimationDuration(0.14)
         switch state {
         case .normal:
+            innerBorderLayer.lineDashPattern = Self.defaultDashPattern
+            outerBorderLayer.lineDashPattern = Self.defaultDashPattern
             innerBorderLayer.lineWidth = 1.5
             innerBorderLayer.strokeColor = NSColor.white.withAlphaComponent(0.95).cgColor
             outerBorderLayer.lineWidth = 3.0
@@ -532,7 +589,19 @@ private final class SelectionOverlayView: NSView {
             for handle in cornerHandleLayers.values {
                 handle.strokeColor = NSColor.white.cgColor
             }
+        case .windowHover:
+            innerBorderLayer.lineDashPattern = nil
+            outerBorderLayer.lineDashPattern = nil
+            innerBorderLayer.lineWidth = 2.0
+            innerBorderLayer.strokeColor = Self.windowHoverBlue
+            outerBorderLayer.lineWidth = 3.8
+            outerBorderLayer.strokeColor = NSColor.black.withAlphaComponent(0.38).cgColor
+            for handle in cornerHandleLayers.values {
+                handle.strokeColor = NSColor.white.cgColor
+            }
         case .dragHover:
+            innerBorderLayer.lineDashPattern = Self.defaultDashPattern
+            outerBorderLayer.lineDashPattern = Self.defaultDashPattern
             innerBorderLayer.lineWidth = 2.0
             innerBorderLayer.strokeColor = NSColor.white.cgColor
             outerBorderLayer.lineWidth = 3.8
@@ -541,6 +610,8 @@ private final class SelectionOverlayView: NSView {
                 handle.strokeColor = NSColor.white.cgColor
             }
         case .outsideReady:
+            innerBorderLayer.lineDashPattern = Self.defaultDashPattern
+            outerBorderLayer.lineDashPattern = Self.defaultDashPattern
             innerBorderLayer.lineWidth = 2.0
             innerBorderLayer.strokeColor = Self.outsideReadyGreen
             outerBorderLayer.lineWidth = 3.8
@@ -555,7 +626,7 @@ private final class SelectionOverlayView: NSView {
     private func updateCursor(at point: NSPoint) {
         switch mode {
         case .selecting:
-            updateBorderVisualState(.normal)
+            updateWindowHover(at: point)
             updateHoveredCorner(nil)
             NSCursor.crosshair.set()
         case .annotating(let rect):
@@ -605,7 +676,8 @@ private final class SelectionOverlayView: NSView {
 
         switch mode {
         case .selecting:
-            if event.clickCount == 2 {
+            let hitWindow = hoveredWindowRect ?? hitTestWindow(at: loc)
+            if event.clickCount == 2, hitWindow == nil {
                 isDraggingSelection = false
                 let fullScreenRect = window?.frame ?? bounds
                 onComplete(capturedImage, fullScreenRect)
@@ -613,8 +685,13 @@ private final class SelectionOverlayView: NSView {
             }
             startPoint = loc
             currentPoint = loc
+            pressedWindowRect = hitWindow
+            hasPassedDragThreshold = false
             isDraggingSelection = true
-            updateOverlay(for: currentSelectionRect, showBadge: true)
+            if hitWindow == nil {
+                updateBorderVisualState(.normal)
+                updateOverlay(for: currentSelectionRect, showBadge: true)
+            }
 
         case .annotating(let rect):
             // 保护录制按钮区域，避免触发框外复制
@@ -671,7 +748,16 @@ private final class SelectionOverlayView: NSView {
 
         switch mode {
         case .selecting:
-            guard isDraggingSelection else { return }
+            guard isDraggingSelection, let start = startPoint else { return }
+            if !hasPassedDragThreshold {
+                if hypot(loc.x - start.x, loc.y - start.y) >= 4 {
+                    hasPassedDragThreshold = true
+                    hoveredWindowRect = nil
+                    updateBorderVisualState(.normal)
+                } else {
+                    return
+                }
+            }
             currentPoint = loc
             updateOverlay(for: currentSelectionRect, showBadge: true)
 
@@ -733,25 +819,34 @@ private final class SelectionOverlayView: NSView {
         case .selecting:
             guard isDraggingSelection else { return }
             isDraggingSelection = false
+
+            if !hasPassedDragThreshold {
+                let clickedWindow = pressedWindowRect
+                startPoint = nil
+                currentPoint = nil
+                pressedWindowRect = nil
+                if let windowRect = clickedWindow {
+                    enterAnnotatingMode(rect: windowRect, cursorPoint: loc)
+                } else {
+                    updateWindowHover(at: loc, force: true)
+                }
+                return
+            }
+
             currentPoint = loc
+            pressedWindowRect = nil
+            hasPassedDragThreshold = false
 
             guard let rect = currentSelectionRect, rect.width >= 4, rect.height >= 4 else {
                 // 未拖出有效选区时保留在截屏态，以便识别随后的快速双击或重新拖拽
                 startPoint = nil
                 currentPoint = nil
-                updateOverlay(for: nil, showBadge: false)
+                updateWindowHover(at: loc, force: true)
                 return
             }
 
-            // 框选完成，进入标注/确认态，并在选区正上方展示极简“录制”按钮与四角控制柄
-            mode = .annotating(rect)
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            annotationContainerLayer.frame = rect
-            CATransaction.commit()
-            updateOverlay(for: rect, showBadge: false, showHandles: true)
-            positionRecordButton(for: rect)
-            updateCursor(at: loc)
+            // 框选完成，进入标注/确认态，并在选区正上方展示极简“录屏”按钮与四角控制柄
+            enterAnnotatingMode(rect: rect, cursorPoint: loc)
 
         case .annotating(let rect):
             if let currentDrag = dragMode {

@@ -33,6 +33,60 @@ enum ScreenCaptureService {
         cachedDisplays.removeAll()
     }
 
+    /// 按 Z-order（从前到后）获取目标显示器上可见应用窗口的局部坐标列表（用于悬停自动吸附）
+    static func visibleWindowRects(on screen: NSScreen) -> [NSRect] {
+        guard let infoList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return []
+        }
+
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        // Quartz 全局坐标以主屏（screens[0]）左上角为原点、Y 轴向下；AppKit 以主屏左下角为原点、Y 轴向上
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
+        let screenFrame = screen.frame
+
+        var result: [NSRect] = []
+        for info in infoList {
+            if let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t, ownerPID == selfPID {
+                continue
+            }
+            // 仅保留标准应用窗口层级（排除菜单栏、Dock、桌面与系统覆盖层）
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else {
+                continue
+            }
+            if let alpha = info[kCGWindowAlpha as String] as? Double, alpha <= 0.01 {
+                continue
+            }
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let cgRect = CGRect(dictionaryRepresentation: boundsDict),
+                  cgRect.width >= 40, cgRect.height >= 40 else {
+                continue
+            }
+
+            let cocoaRect = NSRect(
+                x: cgRect.origin.x,
+                y: primaryHeight - (cgRect.origin.y + cgRect.size.height),
+                width: cgRect.size.width,
+                height: cgRect.size.height
+            )
+            let clipped = cocoaRect.intersection(screenFrame)
+            guard !clipped.isEmpty, clipped.width >= 24, clipped.height >= 24 else {
+                continue
+            }
+
+            let localRect = NSRect(
+                x: clipped.minX - screenFrame.minX,
+                y: clipped.minY - screenFrame.minY,
+                width: clipped.width,
+                height: clipped.height
+            )
+            result.append(localRect)
+        }
+        return result
+    }
+
     /// 启动时后台预热显示器列表，消除首次截屏的枚举延迟
     static func warmup() {
         guard hasPermission() else { return }

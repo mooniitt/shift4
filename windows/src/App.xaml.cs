@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.IO;
 using System.Threading;
@@ -245,10 +246,12 @@ public partial class App : Application
 
         try
         {
+            IReadOnlyList<Rect> windowRects = ScreenCaptureService.GetVisibleWindowRects(targetMonitor);
             BitmapSource captured = ScreenCaptureService.CaptureMonitor(targetMonitor);
             var overlay = new SelectionOverlayWindow(
                 targetMonitor,
                 captured,
+                windowRects,
                 onComplete: (croppedImage, capturePhysRect) => FinishCapture(croppedImage, capturePhysRect, targetMonitor),
                 onStartRecording: physRect => StartRecording(physRect, targetMonitor),
                 onCancel: CancelCapture);
